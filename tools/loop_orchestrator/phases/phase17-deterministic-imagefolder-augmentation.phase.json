@@ -1,0 +1,44 @@
+{
+  "phase_id": "phase17-deterministic-imagefolder-augmentation",
+  "objective": "Let users enable deterministic, train-only image augmentation (horizontal flip, rotation, brightness and contrast jitter) for ImageFolder training from the Training GUI, disabled by default, for both prepared and auto_split layouts, while keeping validation, test and inference preprocessing, model input shape, source data, reproducibility, exact checkpoint/resume, artifact integrity and the stabilized GUI worker lifecycle intact.",
+  "checkpoints": [
+    {"checkpoint_id": "phase17-cp1-deterministic-augmentation-dataset-contract", "goal": "tools/loop_orchestrator/goals/phase17-cp1.json"},
+    {"checkpoint_id": "phase17-cp2-augmentation-training-workflow-gui-integration", "goal": "tools/loop_orchestrator/goals/phase17-cp2.json"},
+    {"checkpoint_id": "phase17-cp3-augmentation-cpu-graduation", "goal": "tools/loop_orchestrator/goals/phase17-cp3.json"}
+  ],
+  "allowed_files": [
+    "src/image_ai_studio/training/imagefolder_augmentation.py",
+    "src/image_ai_studio/training/imagefolder_resume.py",
+    "tests/training/test_imagefolder_augmentation.py",
+    "tests/training/test_imagefolder_resume.py",
+    "src/image_ai_studio/training/imagefolder_workflow.py",
+    "src/image_ai_studio/application/training_controller.py",
+    "src/image_ai_studio/gui/training_page.py",
+    "tests/training/test_imagefolder_workflow.py",
+    "tests/application/test_training_controller.py",
+    "tests/gui/test_training_page.py",
+    "tests/gui/test_imagefolder_augmentation_integration.py",
+    "README.md",
+    "docs/phase17_imagefolder_augmentation.md"
+  ],
+  "allowed_tests": [
+    "phase17_cp1_augmentation_dataset_contract",
+    "phase17_cp2_augmentation_workflow_gui_integration",
+    "phase17_cp3_augmentation_cpu_graduation"
+  ],
+  "final_harness_profile": "full",
+  "max_checkpoints": 3,
+  "max_rework_rounds": 1,
+  "max_model_calls": 16,
+  "max_claude_cost_usd": 7.5,
+  "max_elapsed_seconds": 14400,
+  "completion_conditions": [
+    "Each checkpoint durably records its pre-maker baseline, passes its fixed required-test allowlist, and receives a read-only checkpoint verifier PASS before the next checkpoint starts.",
+    "CP1 provides an immutable, strictly validated augmentation config, a train-only dataset view that never mutates the shared or prepared base datasets, per-sample parameters derived from seed, global epoch and position without any global RNG use, a sampler equivalent to the existing shuffled loader, and backward-compatible versioned resume identity with byte-identical disabled-path metadata.",
+    "CP2 exposes augmentation only through an explicit defaulted request field and a default-unchecked TrainingPage group. It validates before output publication, applies augmentation to the training loader only, records and enforces resume identity, demonstrates CPU exact resume, and preserves the lifecycle, cooperative stop, close, cleanup, rerun, Model Designer handoff, artifact and manifest behavior.",
+    "CP3 completes bounded real local-CPU MainWindow graduations for prepared and auto_split layouts with augmentation enabled. It verifies reproducibility, resume equivalence and rejection, val/test/inference preprocessing invariance, artifacts and inference compatibility, and documents the implemented contract and limitations without fabricated results.",
+    "All Phase 0-16 Training, Inference, Model Designer, preview, folder inference, export, cancellation, close, artifact, integrity, auto-split and GUI worker lifecycle contracts remain compatible. No CUDA requirement, network, download, data copying, new augmentation family, dependency, launcher, packaging, checkpoint or artifact schema change, or CLI exposure is introduced.",
+    "No change occurs outside the thirteen Phase files, no existing assertion is deleted or meaningfully weakened (including the shared auto-split dataset identity assertion), and no unregistered marker, arbitrary sleep, busy loop, forced thread termination, skip or xfail is used as evidence of success.",
+    "After all checkpoint verifiers pass, the Phase-wide read-only verifier runs exactly once against the complete manifest-scoped delta and completion evidence. Only its PASS permits the canonical full project harness to run exactly once, with no verifier after the harness. Any mutation, ambiguous durable state, failure or incomplete evidence fails closed without automatic Phase restart."
+  ]
+}

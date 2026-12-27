@@ -1,0 +1,37 @@
+{
+  "template": false,
+  "checkpoint_id": "phase17-cp3-augmentation-cpu-graduation",
+  "objective": "Graduate deterministic train-only ImageFolder augmentation through the actual MainWindow training path with bounded local-CPU runs for both prepared and auto_split layouts, verify reproducibility, resume equivalence and rejection, artifact integrity and inference compatibility, and document the implemented contract and limitations accurately.",
+  "acceptance_criteria": [
+    "A new focused qtbot integration file tests/gui/test_imagefolder_augmentation_integration.py drives the actual MainWindow and TrainingPage with augmentation enabled against tiny local asymmetric-image datasets in both the prepared train/val/test layout and the Phase 16 auto_split class-root layout.",
+    "Each graduation performs a real bounded CPU training run through the existing controller, Qt worker and workflow. It observes progress and the stabilized asynchronous cleanup, and verifies the portable artifacts, integrity manifest and single-image inference compatibility instead of substituting fabricated backend results. Mock-only evidence does not count as graduation.",
+    "The graduation proves that the GUI augmentation settings and seed reach the workflow request. Validation, test and inference preprocessing stay the deterministic build_transform output, shown by tensor equality on the run's own val/test samples. Source image bytes, class mapping and split membership stay unchanged.",
+    "Two identical augmented runs with the same seed produce equal training history and best-model state. A workflow-level checkpoint/resume exercise with augmentation enabled matches the continuous run with exact equality, and changing an augmentation parameter, enabling or disabling augmentation, or changing the seed is rejected before training or output publication.",
+    "Invalid augmentation input, including no operation selected and an out-of-range value, is reported as a bounded actionable GUI failure. It starts no training work and can be corrected and rerun without stale error, stale progress, duplicate signals, a leaked worker or a leaked thread.",
+    "Disabled-augmentation prepared and auto_split regressions, existing training-page integration, auto-split integration, main window, Model Designer handoff, close coordination, training-to-inference integration, artifact manifest and single-image inference tests all pass unchanged in the same final tree.",
+    "README replaces the outdated 'augmentation unsupported' statement with concise augmentation usage and a relative link to docs/phase17_imagefolder_augmentation.md, without unrelated restructuring or claims stronger than the implementation.",
+    "The detailed document states the supported operations and ranges, the disabled default, the train-only scope, the transform order, the rotation interpolation and fill policy, RNG derivation and isolation, epoch variation, the exact-resume conditions actually tested, the metadata v2/v3 compatibility rules, GUI behavior, lifecycle and failure handling, automated evidence, manual checks and limitations. The limitations include: no augmentation settings in portable artifacts beyond the checkpoint sidecar; no resuming an un-augmented checkpoint with augmentation; no RandomCrop, RandAugment, AutoAugment, saturation or hue; and no separate CUDA exact-resume verification.",
+    "The graduation uses local bounded fixtures, qtbot state observation and CPU only. It performs no download, network access, CUDA requirement, screenshot comparison, arbitrary sleep, busy loop, QThread.terminate(), assertion deletion, skip/xfail escape or marker addition.",
+    "No public API is broken, no checkpoint, artifact or metadata schema changes silently beyond the CP1 versioned rules, no file outside the cumulative thirteen-file Phase allowlist changes, and no Git operation is performed."
+  ],
+  "allowed_files": [
+    "src/image_ai_studio/training/imagefolder_augmentation.py",
+    "src/image_ai_studio/training/imagefolder_resume.py",
+    "tests/training/test_imagefolder_augmentation.py",
+    "tests/training/test_imagefolder_resume.py",
+    "src/image_ai_studio/training/imagefolder_workflow.py",
+    "src/image_ai_studio/application/training_controller.py",
+    "src/image_ai_studio/gui/training_page.py",
+    "tests/training/test_imagefolder_workflow.py",
+    "tests/application/test_training_controller.py",
+    "tests/gui/test_training_page.py",
+    "tests/gui/test_imagefolder_augmentation_integration.py",
+    "README.md",
+    "docs/phase17_imagefolder_augmentation.md"
+  ],
+  "required_tests": [
+    "phase17_cp3_augmentation_cpu_graduation"
+  ],
+  "claude_prompt": "Implement Phase 17 CP3 only in the cumulative thirteen allowed files, retaining the completed CP1 and CP2 contracts. Add tests/gui/test_imagefolder_augmentation_integration.py with bounded real-CPU qtbot graduations that use the actual MainWindow, TrainingPage, controller, Qt worker and workflow with tiny local asymmetric-image datasets for both the prepared and auto_split layouts. Enable augmentation through the GUI, prove request propagation, real asynchronous training, progress, stabilized cleanup, portable artifacts plus integrity manifest and single-image inference compatibility. Show val/test/inference preprocessing equals build_transform, source bytes, class mapping and split membership are unchanged, same-seed runs are reproducible, augmented checkpoint/resume matches the continuous run exactly, and augmentation or seed changes are rejected before publication. Cover invalid-input correction and rerun. Write helper functions locally in the new test file instead of editing existing integration tests. Update README minimally (replace the outdated unsupported-augmentation bullet, add usage and a relative link) and add docs/phase17_imagefolder_augmentation.md with exact contracts, evidence, manual checks, limitations and non-goals. Do not change files outside the allowlist, weaken assertions, add markers or dependencies, use CUDA, network, downloads, screenshots or sleeps, alter established schemas or lifecycle behavior, or perform Git operations.",
+  "estimated_scope": "Bounded real-CPU GUI graduations for two layouts plus documentation, approximately 380-650 changed lines across the cumulative thirteen files."
+}
