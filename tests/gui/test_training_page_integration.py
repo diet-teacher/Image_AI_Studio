@@ -86,7 +86,8 @@ def test_training_page_runs_real_cpu_workflow_end_to_end(tmp_path: Path, qtbot) 
     # 남아있지 않다"는 것을 보여주는 신호이므로 정상이다.
     def _thread_cleaned_up() -> bool:
         try:
-            return page._thread.isRunning() is False
+            thread = page._thread
+            return thread is None or thread.isRunning() is False
         except RuntimeError:
             return True
 

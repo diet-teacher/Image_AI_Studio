@@ -10,7 +10,7 @@ import하는 것만으로는 어떤 side effect도 없다."""
 from __future__ import annotations
 
 import torch
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -32,7 +32,9 @@ from PySide6.QtWidgets import (
 from image_ai_studio.application.training_controller import TrainingController, build_training_request
 from image_ai_studio.gui.qt_training_worker import QtTrainingWorker
 from image_ai_studio.training.config import LR_SCHEDULER_CHOICES, OPTIMIZER_CHOICES, PRECISION_CHOICES
-from image_ai_studio.training.imagefolder_workflow import SEED, ImageFolderWorkflowResult
+from image_ai_studio.training.imagefolder_workflow import (
+    SEED, ImageFolderWorkflowResult, TrainingPreparationStopped,
+)
 from image_ai_studio.training.loop import TrainingProgress
 
 _NO_SCHEDULER_LABEL = "None"
@@ -98,7 +100,7 @@ class TrainingPage(QWidget):
     # -- public: MainWindow.closeEvent()가 사용 ---------------------------------
 
     def is_training_active(self) -> bool:
-        return self._controller.is_running
+        return self._thread is not None or self._controller.is_running
 
     def request_stop_and_close(self) -> None:
         """학습 중이 아니면 즉시 `close_requested`를 emit한다. 학습
@@ -155,8 +157,33 @@ class TrainingPage(QWidget):
         row.addWidget(QLabel("ImageFolder root:"))
         row.addWidget(self._dataset_root_edit)
         row.addWidget(self._dataset_browse_button)
-        group.setLayout(row)
+        form = QFormLayout()
+        form.addRow(row)
+        self._dataset_layout_combo = QComboBox()
+        self._dataset_layout_combo.addItem("Prepared train/val/test folders", "prepared")
+        self._dataset_layout_combo.addItem("Automatic split of class-root folder", "auto_split")
+        form.addRow("Dataset layout:", self._dataset_layout_combo)
+        self._val_fraction_spin = QDoubleSpinBox()
+        self._test_fraction_spin = QDoubleSpinBox()
+        for spin in (self._val_fraction_spin, self._test_fraction_spin):
+            spin.setDecimals(4)
+            spin.setRange(0.0001, 0.9999)
+            spin.setSingleStep(0.05)
+            spin.setValue(0.2)
+            spin.setEnabled(False)
+        form.addRow("Validation fraction:", self._val_fraction_spin)
+        form.addRow("Test fraction:", self._test_fraction_spin)
+        self._dataset_layout_combo.currentIndexChanged.connect(self._on_dataset_layout_changed)
+        group.setLayout(form)
         return group
+
+    def _on_dataset_layout_changed(self) -> None:
+        enabled = (
+            self._dataset_layout_combo.isEnabled()
+            and self._dataset_layout_combo.currentData() == "auto_split"
+        )
+        self._val_fraction_spin.setEnabled(enabled)
+        self._test_fraction_spin.setEnabled(enabled)
 
     def _build_output_group(self) -> QGroupBox:
         group = QGroupBox("Output")
@@ -488,13 +515,19 @@ class TrainingPage(QWidget):
             ),
             export_torchscript=self._export_torchscript_check.isChecked(),
             seed=self._seed_spin.value(),
+            dataset_layout=self._dataset_layout_combo.currentData(),
+            val_fraction=self._val_fraction_spin.value(),
+            test_fraction=self._test_fraction_spin.value(),
         )
 
     # -- Start/Stop lifecycle -------------------------------------------------------
 
     def _on_start_clicked(self) -> None:
+        if self.is_training_active():
+            return
         try:
             request = self._build_request()
+            self._controller.prepare_run()
         except Exception as exc:  # noqa: BLE001 -- request 조립 실패(예: TrainingConfig validation)
             # 이 시점에는 controller.begin_run()이 아직 호출되지 않았다
             # (worker/thread도 생성되지 않음) -- application state는
@@ -515,16 +548,21 @@ class TrainingPage(QWidget):
         self._worker.failed.connect(self._on_failed)
         self._worker.finished.connect(self._thread.quit)
         self._worker.failed.connect(self._thread.quit)
-        # worker.deleteLater()는 worker 자신의 finished/failed에
-        # connect한다(Qt의 canonical moveToThread 패턴 -- worker thread의
-        # event loop가 아직 살아있는 동안 deferred deletion이 그
-        # thread에 posting된다). thread.finished에 connect하면
-        # worker thread의 event loop가 이미 quit()으로 멈춘 뒤라
-        # worker에 대한 deleteLater가 안전하게 처리되지 않을 수 있다
-        # (Phase 5C stabilization에서 드문 native abort의 원인으로
-        # 지목됨, docs/phase5c_training_gui_design.md 참고).
-        self._worker.finished.connect(self._worker.deleteLater)
-        self._worker.failed.connect(self._worker.deleteLater)
+        # worker는 parent 없이 Python이 소유한다. 이전 방식(worker 신호 →
+        # worker.deleteLater, 즉 worker thread에서 삭제)에서는 반복 실행 중
+        # 간헐적 native crash가 관측됐다. 정확한 native 메커니즘은 확인되지
+        # 않았다(PySide/Shiboken 객체 수명·정리 시점 관련 경합은 가설).
+        # Qt 문서는 thread.finished → worker.deleteLater도 지원한다.
+        # 이 구현은 thread.finished 시점에 worker thread 안에서
+        # (DirectConnection, Qt가 허용하는 "push") worker를 GUI thread로
+        # 되돌리고, 삭제는 _on_thread_finished에서 GUI thread의
+        # deleteLater로 한다. 이 방식에서는 지정된 반복 실험 중 crash가
+        # 관측되지 않았다(재발 불가능성의 증명은 아님).
+        worker, gui_thread = self._worker, self.thread()
+        self._thread.finished.connect(
+            lambda: worker.moveToThread(gui_thread), Qt.ConnectionType.DirectConnection
+        )
+        self._thread.finished.connect(self._on_thread_finished)
         self._thread.finished.connect(self._thread.deleteLater)
 
         self._set_controls_enabled(False)
@@ -563,18 +601,30 @@ class TrainingPage(QWidget):
         self._finish_common()
 
     def _on_failed(self, message: str) -> None:
+        if message.startswith(TrainingPreparationStopped.__name__ + ":"):
+            self._status_label.setText("Training stopped by user")
+            self._finish_common()
+            return
         first_line = message.splitlines()[0] if message else "Unknown error"
         self._show_failure(first_line, details=message)
         self._finish_common()
 
     def _show_failure(self, summary: str, *, details: str | None = None) -> None:
         self._status_label.setText("Failed")
-        self._error_summary_label.setText(summary)
-        self._details_text.setPlainText(details if details is not None else summary)
+        self._error_summary_label.setText(summary[:500])
+        self._details_text.setPlainText((details if details is not None else summary)[:4000])
 
     def _finish_common(self) -> None:
-        self._set_controls_enabled(True)
         self._stop_button.setEnabled(False)
+        # Terminal signal delivery precedes native QThread termination. Keep
+        # controls and close pending until thread.finished, without waiting.
+
+    def _on_thread_finished(self) -> None:
+        if self._worker is not None:
+            self._worker.deleteLater()  # 이제 GUI thread 소속 -- GUI event loop가 삭제
+        self._worker = None
+        self._thread = None
+        self._set_controls_enabled(True)
         if self._close_pending:
             self._close_pending = False
             self.close_requested.emit()
@@ -604,6 +654,7 @@ class TrainingPage(QWidget):
         for widget in (
             self._model_json_edit, self._model_browse_button,
             self._dataset_root_edit, self._dataset_browse_button,
+            self._dataset_layout_combo,
             self._output_dir_edit, self._output_browse_button,
             self._epochs_spin, self._batch_size_spin, self._learning_rate_spin,
             self._optimizer_combo, self._device_combo, self._precision_combo,
@@ -624,3 +675,4 @@ class TrainingPage(QWidget):
         scheduler_enabled = enabled and self._scheduler_combo.currentText() != _NO_SCHEDULER_LABEL
         self._scheduler_factor_spin.setEnabled(scheduler_enabled)
         self._scheduler_patience_spin.setEnabled(scheduler_enabled)
+        self._on_dataset_layout_changed()

@@ -9,6 +9,8 @@ train/val/test 구조만 사용해 완전히 오프라인으로 검증한다.
 """
 from __future__ import annotations
 
+import dataclasses
+import json
 from pathlib import Path
 
 import pytest
@@ -36,7 +38,10 @@ from image_ai_studio.training.imagefolder_resume import (
     save_imagefolder_resume_metadata,
 )
 from image_ai_studio.training.loop import TrainingHistory, TrainingResumeState, run_training
-from image_ai_studio.training.torchvision_dataset import make_imagefolder_datasets
+from image_ai_studio.training.torchvision_dataset import (
+    make_imagefolder_auto_split_datasets,
+    make_imagefolder_datasets,
+)
 
 INPUT_SHAPE = (3, 8, 8)
 
@@ -54,6 +59,16 @@ def _make_split(root: Path, split: str, class_to_images: dict[str, int]) -> None
 def _make_standard_dataset(root: Path) -> None:
     for split in ("train", "val", "test"):
         _make_split(root, split, {"cat": 4, "dog": 4})
+
+
+def _make_class_root(root: Path, class_to_images: dict[str, int]) -> None:
+    """root/<class_name>/*.png 구조(단일 class-root 레이아웃,
+    make_imagefolder_auto_split_datasets()가 다루는 레이아웃)를 만든다."""
+    for class_name, count in class_to_images.items():
+        class_dir = root / class_name
+        class_dir.mkdir(parents=True)
+        for i in range(count):
+            Image.new("RGB", (20, 20), color=(10 * i, 20, 30)).save(class_dir / f"{i}.png")
 
 
 def _dropout_classifier_spec(name: str = "imagefolder_resume_test_model") -> ModelSpec:
@@ -462,3 +477,231 @@ def test_imagefolder_checkpoint_resume_matches_continuous_run_exactly(tmp_path: 
 
     _assert_deep_equal(result_a.optimizer_state_dict, result_b2.optimizer_state_dict, "optimizer")
     _assert_deep_equal(result_a.scheduler_state_dict, result_b2.scheduler_state_dict, "scheduler")
+
+
+# -- Phase 16 CP1: resume metadata with make_imagefolder_auto_split_datasets() --
+#
+# build_imagefolder_resume_metadata()는 prepared ImageFolderSplits와 자동
+# split ImageFolderAutoSplit(Subset 기반) 둘 다 받을 수 있어야 한다.
+# _hash_imagefolder_files()가 Subset.indices로 골라진 실제 membership만
+# 해싱하므로, seed/fraction이 달라져 membership이 달라지면 기존
+# train_files_hash/val_files_hash/test_files_hash 필드만으로 이미 감지된다
+# -- metadata JSON 스키마(ImageFolderResumeMetadata의 필드)는 전혀 바뀌지
+# 않는다.
+
+AUTO_SPLIT_INPUT_SHAPE = (3, 8, 8)
+
+
+def _build_auto_split_metadata(
+    root: Path, *, val_fraction: float = 0.2, test_fraction: float = 0.2, seed: int = 1, spec: ModelSpec | None = None
+):
+    spec = spec or _dropout_classifier_spec()
+    splits = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, root, val_fraction=val_fraction, test_fraction=test_fraction, seed=seed
+    )
+    return build_imagefolder_resume_metadata(spec, splits)
+
+
+def test_build_imagefolder_resume_metadata_works_with_auto_split_datasets(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+    spec = _dropout_classifier_spec()
+    splits = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=1
+    )
+
+    metadata = build_imagefolder_resume_metadata(spec, splits)
+
+    assert metadata.class_to_idx == {"cat": 0, "dog": 1}
+    assert metadata.train_size == len(splits.train)
+    assert metadata.val_size == len(splits.val)
+    assert metadata.test_size == len(splits.test)
+
+
+def test_auto_split_resume_metadata_round_trips_through_save_and_load(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+    metadata = _build_auto_split_metadata(tmp_path)
+
+    metadata_path = tmp_path / "checkpoint.pt.meta.json"
+    save_imagefolder_resume_metadata(metadata, metadata_path)
+    reloaded = load_imagefolder_resume_metadata(metadata_path)
+
+    assert reloaded == metadata
+
+
+def test_require_compatible_imagefolder_resume_metadata_accepts_identical_auto_split_runs(tmp_path: Path) -> None:
+    """같은 (root, val_fraction, test_fraction, seed)로 독립적으로 두 번
+    호출해도 membership이 완전히 동일해야 하므로 metadata가 일치해야
+    한다."""
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+
+    metadata_a = _build_auto_split_metadata(tmp_path)
+    metadata_b = _build_auto_split_metadata(tmp_path)
+
+    assert metadata_a == metadata_b
+    require_compatible_imagefolder_resume_metadata(metadata_a, metadata_b)  # raise 없이 통과해야 함
+
+
+def test_require_compatible_imagefolder_resume_metadata_rejects_seed_change(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+    spec = _dropout_classifier_spec()
+
+    saved = _build_auto_split_metadata(tmp_path, seed=1, spec=spec)
+    current = _build_auto_split_metadata(tmp_path, seed=2, spec=spec)
+
+    with pytest.raises(ValueError):
+        require_compatible_imagefolder_resume_metadata(saved, current)
+
+
+def test_require_compatible_imagefolder_resume_metadata_rejects_fraction_change(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+    spec = _dropout_classifier_spec()
+
+    saved = _build_auto_split_metadata(tmp_path, val_fraction=0.2, test_fraction=0.2, seed=1, spec=spec)
+    current = _build_auto_split_metadata(tmp_path, val_fraction=0.3, test_fraction=0.1, seed=1, spec=spec)
+
+    with pytest.raises(ValueError):
+        require_compatible_imagefolder_resume_metadata(saved, current)
+
+
+def test_require_compatible_imagefolder_resume_metadata_rejects_auto_split_file_set_change(tmp_path: Path) -> None:
+    saved_root = tmp_path / "saved"
+    current_root = tmp_path / "current"
+    _make_class_root(saved_root, {"cat": 10, "dog": 10})
+    _make_class_root(current_root, {"cat": 10, "dog": 10})
+    (current_root / "cat" / "0.png").rename(current_root / "cat" / "renamed.png")
+    spec = _dropout_classifier_spec()
+
+    saved = _build_auto_split_metadata(saved_root, spec=spec)
+    current = _build_auto_split_metadata(current_root, spec=spec)
+
+    with pytest.raises(ValueError):
+        require_compatible_imagefolder_resume_metadata(saved, current)
+
+
+# -- rework fix: split params must be part of resume identity even when -----
+# -- membership/counts happen to be unchanged --------------------------------
+#
+# 10장/class에서 val_fraction 0.20과 0.21은 둘 다 floor(10*x)=2로 같은
+# 카운트를 만들고, seed가 같으면 같은 permutation에서 같은 앞 2개를
+# 고르므로 membership(=train/val/test_files_hash)까지 완전히 같아진다.
+# 이전에는 metadata가 파일 해시/카운트만 봤으므로 이 경우를 놓쳤다 --
+# 지금은 split_val_fraction/split_seed 필드 자체를 비교하므로 이런
+# "파라미터는 바뀌었지만 결과 파일 집합은 우연히 같은" 경우도 잡는다.
+
+
+def test_require_compatible_imagefolder_resume_metadata_rejects_fraction_change_with_unchanged_counts_and_files(
+    tmp_path: Path,
+) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+    spec = _dropout_classifier_spec()
+
+    saved = _build_auto_split_metadata(tmp_path, val_fraction=0.20, test_fraction=0.20, seed=1, spec=spec)
+    current = _build_auto_split_metadata(tmp_path, val_fraction=0.21, test_fraction=0.20, seed=1, spec=spec)
+
+    # 카운트와 실제 파일 집합(membership)은 floor(10*0.20)==floor(10*0.21)==2라서 완전히 같다 --
+    # 이 케이스가 정확히 회귀 시나리오를 재현한다.
+    assert saved.train_size == current.train_size
+    assert saved.val_size == current.val_size
+    assert saved.test_size == current.test_size
+    assert saved.train_files_hash == current.train_files_hash
+    assert saved.val_files_hash == current.val_files_hash
+    assert saved.test_files_hash == current.test_files_hash
+    # 그런데도 fraction 자체는 다르다.
+    assert saved.split_val_fraction != current.split_val_fraction
+
+    with pytest.raises(ValueError, match="split_val_fraction"):
+        require_compatible_imagefolder_resume_metadata(saved, current)
+
+
+def test_require_compatible_imagefolder_resume_metadata_rejects_split_seed_field_even_with_identical_hashes(
+    tmp_path: Path,
+) -> None:
+    """membership/파일 해시가 우연히 완전히 같더라도(dataclasses.replace로
+    강제 재현), split_seed 필드 자체가 다르면 거부되어야 한다 -- RNG
+    permutation이 실제로 우연히 겹치는 경우를 기다리지 않고 메커니즘
+    자체를 결정론적으로 고정한다."""
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+    saved = _build_auto_split_metadata(tmp_path, seed=1)
+    current = dataclasses.replace(saved, split_seed=2)
+
+    with pytest.raises(ValueError, match="split_seed"):
+        require_compatible_imagefolder_resume_metadata(saved, current)
+
+
+def test_require_compatible_imagefolder_resume_metadata_rejects_split_test_fraction_field_even_with_identical_hashes(
+    tmp_path: Path,
+) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+    saved = _build_auto_split_metadata(tmp_path, test_fraction=0.2)
+    current = dataclasses.replace(saved, split_test_fraction=0.3)
+
+    with pytest.raises(ValueError, match="split_test_fraction"):
+        require_compatible_imagefolder_resume_metadata(saved, current)
+
+
+def test_build_imagefolder_resume_metadata_records_split_params_for_auto_split(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+
+    metadata = _build_auto_split_metadata(tmp_path, val_fraction=0.25, test_fraction=0.15, seed=7)
+
+    assert metadata.split_seed == 7
+    assert metadata.split_val_fraction == 0.25
+    assert metadata.split_test_fraction == 0.15
+
+
+def test_build_imagefolder_resume_metadata_leaves_split_params_none_for_prepared_layout(tmp_path: Path) -> None:
+    _make_standard_dataset(tmp_path)
+    spec = _dropout_classifier_spec()
+    splits = make_imagefolder_datasets(INPUT_SHAPE, tmp_path)
+
+    metadata = build_imagefolder_resume_metadata(spec, splits)
+
+    assert metadata.split_seed is None
+    assert metadata.split_val_fraction is None
+    assert metadata.split_test_fraction is None
+
+
+def test_require_compatible_imagefolder_resume_metadata_accepts_identical_prepared_layout_metadata_with_none_split_params(
+    tmp_path: Path,
+) -> None:
+    """prepared-layout(ImageFolderSplits)에는 split 개념이 없어
+    split_seed/split_val_fraction/split_test_fraction이 항상 None이다 --
+    이 필드들이 비교 대상에 추가되어도 saved/current 둘 다 None이면
+    아무 영향 없이 기존처럼 통과해야 한다."""
+    _make_standard_dataset(tmp_path)
+    metadata = _build_metadata(tmp_path)
+
+    require_compatible_imagefolder_resume_metadata(metadata, metadata)  # raise 없이 통과해야 함
+
+
+# -- legacy metadata_version=1 파일과의 하위호환 -------------------------------
+
+
+def test_load_imagefolder_resume_metadata_defaults_missing_split_fields_for_legacy_version_1(
+    tmp_path: Path,
+) -> None:
+    """Phase 16 CP1 이전(버전 1)에 저장된 metadata 파일에는
+    split_seed/split_val_fraction/split_test_fraction 키가 아예 없다 --
+    로드 시 이 필드들은 None으로 채워져야 하고, 버전 1 자체는 여전히
+    지원되는 버전으로 받아들여져야 한다."""
+    _make_standard_dataset(tmp_path)
+    spec = _dropout_classifier_spec()
+    splits = make_imagefolder_datasets(INPUT_SHAPE, tmp_path)
+    metadata = build_imagefolder_resume_metadata(spec, splits)
+
+    legacy_payload = dataclasses.asdict(metadata)
+    legacy_payload["metadata_version"] = 1
+    del legacy_payload["split_seed"]
+    del legacy_payload["split_val_fraction"]
+    del legacy_payload["split_test_fraction"]
+
+    path = tmp_path / "legacy.meta.json"
+    path.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+    loaded = load_imagefolder_resume_metadata(path)
+
+    assert loaded.metadata_version == 1
+    assert loaded.split_seed is None
+    assert loaded.split_val_fraction is None
+    assert loaded.split_test_fraction is None
+    assert loaded.train_files_hash == metadata.train_files_hash

@@ -8,14 +8,19 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
+import random
 from pathlib import Path
 
 import pytest
 import torch
 from PIL import Image
+from torch.utils.data import DataLoader, Subset
 
 from image_ai_studio.training.torchvision_dataset import (
+    ImageFolderAutoSplit,
     load_class_mapping,
+    make_imagefolder_auto_split_datasets,
     make_imagefolder_datasets,
     require_matching_num_classes,
     save_class_mapping,
@@ -36,6 +41,18 @@ def _make_standard_dataset(root: Path) -> None:
     """train/val/test 전부 cat/dog 두 클래스로 동일하게 구성."""
     for split in ("train", "val", "test"):
         _make_split(root, split, {"cat": 2, "dog": 2})
+
+
+def _make_class_root(root: Path, class_to_images: dict[str, int]) -> None:
+    """root/<class_name>/*.png 구조를 만든다 (단일 class-root 레이아웃 --
+    make_imagefolder_auto_split_datasets()가 다루는 구조로,
+    root/train|val|test/<class_name>/*.png의 prepared 레이아웃과는
+    완전히 다르다)."""
+    for class_name, count in class_to_images.items():
+        class_dir = root / class_name
+        class_dir.mkdir(parents=True)
+        for i in range(count):
+            Image.new("RGB", (20, 20), color=(10 * i, 20, 30)).save(class_dir / f"{i}.png")
 
 
 # -- 1. 정상 ImageFolder 3 split 로딩 -----------------------------------------
@@ -362,3 +379,449 @@ def test_save_class_mapping_serialization_failure_without_existing_dest_leaves_d
 def test_save_class_mapping_signature_is_unchanged() -> None:
     params = list(inspect.signature(save_class_mapping).parameters)
     assert params == ["classes", "class_to_idx", "path"]
+
+
+# -- Phase 16 CP1: make_imagefolder_auto_split_datasets() ---------------------
+#
+# 위 테스트들과 달리 이 구간은 root/<class_name>/*.png 형태의 단일
+# class-root 레이아웃(_make_class_root)만 쓴다. make_imagefolder_datasets()
+# (prepared train/val/test 레이아웃)의 기존 동작/테스트는 전혀 건드리지
+# 않는다 -- 위 테스트들이 여전히 그대로 통과하는 것 자체가 "prepared
+# 경로가 byte-for-byte 그대로"라는 계약의 증거다.
+
+AUTO_SPLIT_INPUT_SHAPE = (3, 8, 8)
+
+
+def _all_split_paths(split: Subset) -> list[str]:
+    base = split.dataset
+    root = Path(base.root)
+    return sorted(Path(base.samples[i][0]).relative_to(root).as_posix() for i in split.indices)
+
+
+def _class_counts(split: Subset) -> dict[str, int]:
+    base = split.dataset
+    idx_to_class = {index: name for name, index in base.class_to_idx.items()}
+    counts: dict[str, int] = {}
+    for i in split.indices:
+        class_name = idx_to_class[base.samples[i][1]]
+        counts[class_name] = counts.get(class_name, 0) + 1
+    return counts
+
+
+# -- determinism / disjointness / completeness --------------------------------
+
+
+def test_make_imagefolder_auto_split_datasets_is_deterministic_for_same_inputs(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+
+    splits_a = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=42
+    )
+    splits_b = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=42
+    )
+
+    assert _all_split_paths(splits_a.train) == _all_split_paths(splits_b.train)
+    assert _all_split_paths(splits_a.val) == _all_split_paths(splits_b.val)
+    assert _all_split_paths(splits_a.test) == _all_split_paths(splits_b.test)
+    assert list(splits_a.train.indices) == list(splits_b.train.indices)
+    assert list(splits_a.val.indices) == list(splits_b.val.indices)
+    assert list(splits_a.test.indices) == list(splits_b.test.indices)
+
+
+def test_make_imagefolder_auto_split_datasets_splits_are_disjoint_and_complete(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 9, "bird": 11})
+
+    splits = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.25, test_fraction=0.25, seed=7
+    )
+
+    train_set = set(splits.train.indices)
+    val_set = set(splits.val.indices)
+    test_set = set(splits.test.indices)
+
+    assert train_set.isdisjoint(val_set)
+    assert train_set.isdisjoint(test_set)
+    assert val_set.isdisjoint(test_set)
+
+    total_samples = len(splits.train.dataset.samples)
+    assert train_set | val_set | test_set == set(range(total_samples))
+    assert len(train_set) + len(val_set) + len(test_set) == total_samples
+
+
+def test_make_imagefolder_auto_split_datasets_is_class_stratified(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 20})
+
+    splits = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=1
+    )
+
+    train_counts = _class_counts(splits.train)
+    val_counts = _class_counts(splits.val)
+    test_counts = _class_counts(splits.test)
+
+    # val/test per class = floor(n * fraction), remainder -> train
+    assert val_counts == {"cat": 2, "dog": 4}
+    assert test_counts == {"cat": 2, "dog": 4}
+    assert train_counts == {"cat": 6, "dog": 12}
+
+
+def test_make_imagefolder_auto_split_datasets_same_classes_and_mapping_across_splits(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+
+    splits = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=1
+    )
+
+    assert splits.classes == ["cat", "dog"]
+    assert splits.class_to_idx == {"cat": 0, "dog": 1}
+    assert splits.train.dataset is splits.val.dataset is splits.test.dataset
+
+
+def test_make_imagefolder_auto_split_datasets_different_seeds_change_membership_not_counts(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+
+    splits_a = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=1
+    )
+    splits_b = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=2
+    )
+
+    assert len(splits_a.train) == len(splits_b.train)
+    assert len(splits_a.val) == len(splits_b.val)
+    assert len(splits_a.test) == len(splits_b.test)
+    assert _class_counts(splits_a.train) == _class_counts(splits_b.train)
+    assert _class_counts(splits_a.val) == _class_counts(splits_b.val)
+    assert _class_counts(splits_a.test) == _class_counts(splits_b.test)
+
+    assert _all_split_paths(splits_a.train) != _all_split_paths(splits_b.train)
+
+
+# -- rounding / boundary counts ------------------------------------------------
+
+
+def test_make_imagefolder_auto_split_datasets_minimum_size_boundary(tmp_path: Path) -> None:
+    """세 값 (val, test, train) 각각 최소 1개씩 나올 수 있는 딱 그
+    경계값(n=3, floor(3*0.34)=1)에서 정확히 1/1/1로 나뉘어야 한다. 0.34를
+    쓰는 이유: 1/3처럼 부동소수점 표현이 근사되는 값 대신, floor 경계가
+    명확한 값으로 테스트를 부동소수점 반올림 우연에 의존하지 않게 한다."""
+    _make_class_root(tmp_path, {"cat": 3})
+
+    splits = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.34, test_fraction=0.34, seed=0
+    )
+
+    assert len(splits.train) == 1
+    assert len(splits.val) == 1
+    assert len(splits.test) == 1
+
+
+def test_make_imagefolder_auto_split_datasets_uneven_count_floors_val_and_test(tmp_path: Path) -> None:
+    """n=7, val_fraction=0.3 -> floor(7*0.3)=2, test_fraction=0.3 ->
+    floor(7*0.3)=2, train은 나머지 3."""
+    _make_class_root(tmp_path, {"cat": 7})
+
+    splits = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.3, test_fraction=0.3, seed=0
+    )
+
+    assert len(splits.val) == 2
+    assert len(splits.test) == 2
+    assert len(splits.train) == 3
+
+
+# -- invalid fractions ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("val_fraction", "test_fraction"),
+    [
+        (True, 0.2),  # bool
+        (0.2, False),  # bool
+        (math.nan, 0.2),
+        (0.2, math.inf),
+        (0.0, 0.2),  # val_fraction out of (0, 1)
+        (1.0, 0.1),
+        (0.2, 0.0),
+        (0.2, 1.0),
+        (-0.1, 0.2),
+        (0.2, -0.1),
+        (0.5, 0.5),  # sum == 1.0, no train share
+        (0.7, 0.5),  # sum > 1.0
+    ],
+)
+def test_make_imagefolder_auto_split_datasets_rejects_invalid_fractions(
+    tmp_path: Path, val_fraction: object, test_fraction: object
+) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+
+    with pytest.raises(ValueError):
+        make_imagefolder_auto_split_datasets(
+            AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=val_fraction, test_fraction=test_fraction, seed=0
+        )
+
+
+def test_make_imagefolder_auto_split_datasets_rejects_bool_seed(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+
+    with pytest.raises(ValueError, match="seed"):
+        make_imagefolder_auto_split_datasets(
+            AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=True
+        )
+
+
+def test_make_imagefolder_auto_split_datasets_rejects_non_int_seed(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+
+    with pytest.raises(ValueError, match="seed"):
+        make_imagefolder_auto_split_datasets(
+            AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=1.5
+        )
+
+
+# -- too-small classes ----------------------------------------------------------
+
+
+def test_make_imagefolder_auto_split_datasets_rejects_class_too_small_for_all_splits(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 2, "dog": 10})  # cat: n=2 -> val/test/train 중 하나는 0개
+
+    with pytest.raises(ValueError, match="cat"):
+        make_imagefolder_auto_split_datasets(
+            AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.34, test_fraction=0.34, seed=0
+        )
+
+
+def test_make_imagefolder_auto_split_datasets_rejects_empty_class_directory(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10})
+    (tmp_path / "dog").mkdir()  # 빈 디렉터리
+
+    with pytest.raises(ValueError, match="empty"):
+        make_imagefolder_auto_split_datasets(
+            AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=0
+        )
+
+
+def test_make_imagefolder_auto_split_datasets_accepts_images_in_nested_class_subdirectories(tmp_path: Path) -> None:
+    """클래스 디렉터리 바로 아래가 아니라 하위 폴더 안에만 이미지가 있는
+    레이아웃(root/cat/nested/deeper/*.png)도 정상적으로 discover되어야
+    한다 -- torchvision ImageFolder 자체가 os.walk(followlinks=True)로
+    재귀 탐색하므로, 이 API의 사전 검증(_require_valid_class_root)도
+    직계 자식만 보고 이런 정상 레이아웃을 잘못 "빈 클래스"로 거부하면
+    안 된다(회귀 테스트)."""
+    for class_name, count in {"cat": 6, "dog": 6}.items():
+        nested_dir = tmp_path / class_name / "nested" / "deeper"
+        nested_dir.mkdir(parents=True)
+        for i in range(count):
+            Image.new("RGB", (20, 20), color=(10 * i, 20, 30)).save(nested_dir / f"{i}.png")
+
+    splits = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=0
+    )
+
+    assert len(splits.train) + len(splits.val) + len(splits.test) == 12
+    assert splits.classes == ["cat", "dog"]
+
+
+def test_make_imagefolder_auto_split_datasets_rejects_class_directory_with_only_empty_nested_subdirectory(
+    tmp_path: Path,
+) -> None:
+    """하위 폴더는 있지만 그 안에도 파일이 전혀 없으면 여전히 빈 클래스로
+    거부해야 한다 -- 재귀 검사로 바뀌었다고 해서 "파일이 어딘가 있어야
+    한다"는 계약 자체가 느슨해지면 안 된다."""
+    _make_class_root(tmp_path, {"cat": 10})
+    (tmp_path / "dog" / "nested").mkdir(parents=True)  # 재귀적으로도 파일 없음
+
+    with pytest.raises(ValueError, match="empty"):
+        make_imagefolder_auto_split_datasets(
+            AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=0
+        )
+
+
+def test_make_imagefolder_auto_split_datasets_rejects_no_class_subdirectories(tmp_path: Path) -> None:
+    (tmp_path / "stray.png").write_bytes(b"not a real image")
+
+    with pytest.raises(ValueError, match="class subdirector"):
+        make_imagefolder_auto_split_datasets(
+            AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=0
+        )
+
+
+def test_make_imagefolder_auto_split_datasets_rejects_missing_root(tmp_path: Path) -> None:
+    missing_root = tmp_path / "does_not_exist"
+
+    with pytest.raises(ValueError, match="does not exist"):
+        make_imagefolder_auto_split_datasets(
+            AUTO_SPLIT_INPUT_SHAPE, missing_root, val_fraction=0.2, test_fraction=0.2, seed=0
+        )
+
+
+def test_make_imagefolder_auto_split_datasets_rejects_file_as_root(tmp_path: Path) -> None:
+    file_root = tmp_path / "not_a_dir.txt"
+    file_root.write_text("nope", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="not a directory"):
+        make_imagefolder_auto_split_datasets(
+            AUTO_SPLIT_INPUT_SHAPE, file_root, val_fraction=0.2, test_fraction=0.2, seed=0
+        )
+
+
+def test_make_imagefolder_auto_split_datasets_rejects_unsupported_root_type(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="root"):
+        make_imagefolder_auto_split_datasets(
+            AUTO_SPLIT_INPUT_SHAPE, 12345, val_fraction=0.2, test_fraction=0.2, seed=0  # type: ignore[arg-type]
+        )
+
+
+def test_make_imagefolder_auto_split_datasets_rejects_non_rgb_input_shape(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+
+    with pytest.raises(ValueError, match="3-channel"):
+        make_imagefolder_auto_split_datasets(
+            (1, 8, 8), tmp_path, val_fraction=0.2, test_fraction=0.2, seed=0
+        )
+
+
+# -- symlink rejection (플랫폼이 symlink를 지원하지 않으면 skip) ----------------
+
+
+def _try_symlink(link: Path, target: Path) -> bool:
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except (OSError, NotImplementedError):
+        return False
+    return True
+
+
+def test_make_imagefolder_auto_split_datasets_rejects_symlinked_root(tmp_path: Path) -> None:
+    real_root = tmp_path / "real_root"
+    _make_class_root(real_root, {"cat": 10, "dog": 10})
+    symlink_root = tmp_path / "symlink_root"
+
+    if not _try_symlink(symlink_root, real_root):
+        pytest.skip("symlinks are not supported on this platform/permission level")
+
+    with pytest.raises(ValueError, match="symlink"):
+        make_imagefolder_auto_split_datasets(
+            AUTO_SPLIT_INPUT_SHAPE, symlink_root, val_fraction=0.2, test_fraction=0.2, seed=0
+        )
+
+
+def test_make_imagefolder_auto_split_datasets_rejects_symlinked_class_directory(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    real_class_dir = tmp_path / "real_dog"
+    _make_class_root(root, {"cat": 10})
+    _make_class_root(tmp_path, {"real_dog": 10})
+    symlinked_class_dir = root / "dog"
+
+    if not _try_symlink(symlinked_class_dir, real_class_dir):
+        pytest.skip("symlinks are not supported on this platform/permission level")
+
+    with pytest.raises(ValueError, match="symlink"):
+        make_imagefolder_auto_split_datasets(
+            AUTO_SPLIT_INPUT_SHAPE, root, val_fraction=0.2, test_fraction=0.2, seed=0
+        )
+
+
+# -- global RNG isolation --------------------------------------------------------
+
+
+def test_make_imagefolder_auto_split_datasets_does_not_mutate_global_torch_rng_state(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+
+    torch.manual_seed(1234)
+    state_before = torch.get_rng_state().clone()
+
+    make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=999
+    )
+
+    state_after = torch.get_rng_state()
+    assert torch.equal(state_before, state_after)
+
+
+def test_make_imagefolder_auto_split_datasets_does_not_consume_global_python_random_state(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+
+    random.seed(1234)
+    state_before = random.getstate()
+
+    make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=999
+    )
+
+    state_after = random.getstate()
+    assert state_before == state_after
+
+
+def test_make_imagefolder_auto_split_datasets_ignores_global_torch_seed(tmp_path: Path) -> None:
+    """전역 torch.manual_seed()를 다르게 걸어도(전역 RNG를 실제로
+    소비/참조하지 않으므로) 같은 함수 seed 인자는 항상 같은 membership을
+    낸다."""
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+
+    torch.manual_seed(1)
+    splits_a = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=999
+    )
+    torch.manual_seed(99999)
+    splits_b = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=999
+    )
+
+    assert _all_split_paths(splits_a.train) == _all_split_paths(splits_b.train)
+
+
+# -- DataLoader compatibility ----------------------------------------------------
+
+
+def test_make_imagefolder_auto_split_datasets_works_with_dataloader(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+
+    splits = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=0
+    )
+
+    loader = DataLoader(splits.train, batch_size=2, shuffle=True)
+    seen = 0
+    for images, labels in loader:
+        assert images.shape[1:] == (3, 8, 8)
+        assert images.dtype == torch.float32
+        seen += images.shape[0]
+        assert all(label in (0, 1) for label in labels.tolist())
+    assert seen == len(splits.train)
+
+
+# -- return type / fields --------------------------------------------------------
+
+
+def test_make_imagefolder_auto_split_datasets_returns_named_tuple_with_expected_fields(tmp_path: Path) -> None:
+    _make_class_root(tmp_path, {"cat": 10, "dog": 10})
+
+    splits = make_imagefolder_auto_split_datasets(
+        AUTO_SPLIT_INPUT_SHAPE, tmp_path, val_fraction=0.2, test_fraction=0.2, seed=5
+    )
+
+    assert isinstance(splits, ImageFolderAutoSplit)
+    assert splits.seed == 5
+    assert splits.val_fraction == 0.2
+    assert splits.test_fraction == 0.2
+
+
+# -- prepared-layout compatibility (regression) ----------------------------------
+#
+# make_imagefolder_datasets()(prepared root/train, root/val, root/test)는
+# 이 Phase에서 전혀 수정되지 않았다 -- 이 테스트는 그 사실을 이 파일
+# 안에서도 명시적으로 한 번 더 고정한다 (자동 감지/재해석이 추가되지
+# 않았다는 것과, 두 API가 서로 다른 함수라는 것 둘 다 확인).
+
+
+def test_make_imagefolder_datasets_unaffected_by_auto_split_addition(tmp_path: Path) -> None:
+    _make_standard_dataset(tmp_path)
+
+    splits = make_imagefolder_datasets((3, 8, 8), tmp_path)
+
+    assert len(splits.train) == 4
+    assert len(splits.val) == 4
+    assert len(splits.test) == 4
+    assert splits.classes == ["cat", "dog"]

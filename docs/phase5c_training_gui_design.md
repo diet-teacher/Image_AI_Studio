@@ -336,3 +336,32 @@ teardown 완료 시점은 서로 다른 queued event이므로 별도로 기다�
 8회(초기 6회 + 문서 정합성 재확인 라운드 2회) -- 도합 100회 이상의
 반복 실행에서 abort가 **0회**였다.
 
+**정정 (2026-12, GUI worker 정리 안정화).**
+
+- Qt 문서: 위 Root cause의 "`thread.finished` 시점에는 worker
+  `deleteLater`가 처리되지 않을 수 있다"는 설명은 Qt 공식 문서와 맞지
+  않는다. `QThread::finished` 문서는 이 시점에 event loop가 멈췄어도
+  "deferred deletion events"는 처리된다고 하며, `thread.finished →
+  worker.deleteLater` 연결을 지원·권장한다. 이 패턴 자체가 잘못됐다고
+  볼 근거는 없다.
+- 관측: 위 Fix(worker 자신의 `finished`/`failed` → `deleteLater`)를 쓰는
+  구현에서, 전체 모듈 수집 + application/gui 실행 조건(Windows platform)
+  으로 반복했을 때 간헐적 native crash가 관측됐다(교대 실험 20회 중 5회).
+  `thread.finished → worker.deleteLater` 변형은 `tests/gui`만 실행한
+  4회 모두 crash했다. 실행 범위가 다르므로 두 빈도를 직접 비교해 인과를
+  단정하지 않는다.
+- 가설(미확정): parent 없는 Python 소유 worker의 PySide/Shiboken 객체
+  수명·정리 시점과 관련된 경합. 정확한 native 메커니즘은 확인되지 않았다.
+
+현재 방식(TrainingPage/InferencePage 공통): `thread.finished`에
+DirectConnection으로 연결한 함수가 worker thread 안에서
+`worker.moveToThread(GUI thread)`로 worker를 GUI thread로 되돌리고
+(Qt가 허용하는 push), 페이지의 thread-finished 핸들러가 GUI thread에서
+`worker.deleteLater()`를 호출한다. 이 방식에서는 위 반복 조건 20회 중
+crash가 관측되지 않았다. 재발 불가능성의 증명은 아니다.
+`tests/gui/test_training_page.py`와 `test_inference_page.py`의
+`*_destroyed_on_gui_thread*` 테스트는 이 설계(성공·실패·중지/취소에서
+실제 QObject 파괴, GUI thread 삭제)를 검증한다. 이전 방식이 이 테스트에서
+실패한다는 사실은 이전 방식의 Qt 규칙 위반이나 crash 원인을 증명하지
+않는다. 실험 기록은 ignored `.loop/gui-worker-lifecycle-recovery/`에 있다.
+

@@ -296,3 +296,78 @@ def test_controller_stop_event_is_real_threading_event() -> None:
     controller.begin_run()
     controller.run(_dummy_request())
     assert stop_event_seen[0].is_set() is False
+
+
+def test_split_defaults_preserve_request_constructor_and_builder() -> None:
+    direct = _dummy_request()
+    built = build_training_request(
+        model_json_path="model.json", dataset_root="data", output_dir="out",
+        epochs=1, batch_size=4, learning_rate=0.01,
+    )
+    for request in (direct, built):
+        assert request.dataset_layout == "prepared"
+        assert request.val_fraction == 0.2
+        assert request.test_fraction == 0.2
+
+
+def test_auto_split_request_reaches_controller_backend_unchanged() -> None:
+    seen = []
+
+    def backend(request, **kwargs):
+        seen.append(request)
+        return _fake_result()
+
+    request = build_training_request(
+        model_json_path="model.json", dataset_root="data", output_dir="out",
+        epochs=1, batch_size=4, learning_rate=0.01,
+        dataset_layout="auto_split", val_fraction=0.25, test_fraction=0.125, seed=87,
+    )
+    controller = TrainingController(backend=backend)
+    controller.begin_run()
+    controller.run(request)
+    assert seen == [request]
+    assert seen[0] is request
+    assert (request.dataset_layout, request.val_fraction, request.test_fraction, request.seed) == (
+        "auto_split", 0.25, 0.125, 87,
+    )
+
+
+@pytest.mark.parametrize("options", [
+    {"dataset_layout": "unknown"},
+    {"val_fraction": 0}, {"test_fraction": float("nan")},
+    {"val_fraction": True}, {"val_fraction": 0.6, "test_fraction": 0.4},
+    {"seed": True}, {"seed": 1.5},
+])
+def test_auto_split_request_rejects_invalid_options(options) -> None:
+    kwargs = dict(dataset_layout="auto_split", val_fraction=0.2, test_fraction=0.2, seed=5)
+    kwargs.update(options)
+    with pytest.raises(ValueError):
+        build_training_request(
+            model_json_path="model.json", dataset_root="data", output_dir="out",
+            epochs=1, batch_size=4, learning_rate=0.01, **kwargs,
+        )
+
+
+def test_prepared_start_consumes_reservation_once_without_losing_stop() -> None:
+    seen = []
+
+    def backend(request, *, progress_callback=None, should_stop=None):
+        seen.append(should_stop())
+        return _fake_result()
+
+    controller = TrainingController(backend=backend)
+    controller.prepare_run()
+    token = controller._stop_event
+    with pytest.raises(TrainingAlreadyRunningError):
+        controller.prepare_run()
+    controller.request_stop()
+    controller.begin_run()
+    assert controller.state == "stopping"
+    assert controller._stop_event is token
+    with pytest.raises(TrainingAlreadyRunningError):
+        controller.begin_run()
+    controller.run(_dummy_request())
+    controller.prepare_run()
+    controller.begin_run()
+    controller.run(_dummy_request())
+    assert seen == [True, False]

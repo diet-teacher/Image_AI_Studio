@@ -3,8 +3,9 @@ coordination. Extends CP1's request-building form and CP2's async Run
 Inference lifecycle -- a QThread + QtInferenceWorker pair wired around the
 injected InferenceController, following the same canonical lifecycle as
 TrainingPage/QtTrainingWorker (Phase 5C): started->run, finished/failed->page
-slots + thread.quit + worker.deleteLater, thread.finished->thread.deleteLater
-+ reference cleanup -- with a result area that presents the existing
+slots + thread.quit, thread.finished->thread.deleteLater + reference cleanup
+(the worker itself is pushed back to the GUI thread on thread.finished and
+deleted there with deleteLater -- see `_start_single_run`) -- with a result area that presents the existing
 InferenceResult fields (predicted class, confidence, class probabilities,
 inference duration) after a successful run, without recalculating any
 prediction values. CP4 adds `is_inference_active()`/`request_close()` so
@@ -26,8 +27,8 @@ folder mode the visible shared artifact/device/precision inputs plus a
 dedicated folder chooser are snapshotted into a checkpoint-1
 `FolderInferenceRequest` and run through one injected
 `FolderInferenceController` + `QtFolderInferenceWorker` using the exact
-same canonical QThread lifecycle (bound-method slots, worker.deleteLater
-on the worker's own finished/failed, thread.deleteLater on thread.finished).
+same QThread lifecycle (bound-method slots, thread.deleteLater on
+thread.finished, worker deleted on the GUI thread after thread.finished).
 Per-image outcomes are shown in discovered order, one row per image, with
 aggregate total/succeeded/failed counts. A folder run with per-image
 failures mixed in is a *completed* batch (worker `finished`), not a fatal
@@ -53,8 +54,8 @@ Phase 12 CP3: folder mode gains an accessible ``QProgressBar`` + a concise
 ``Cancel`` button (both inside the folder-result group, so single-image mode
 still hides them). ``progress``/``cancelled`` from ``QtFolderInferenceWorker``
 are connected to bound handlers *before* ``thread.start()``, and ``cancelled``
-rides the same ``thread.quit`` + ``worker.deleteLater`` +
-``_on_folder_thread_finished`` cleanup path as ``finished``/``failed``.
+rides the same ``thread.quit`` + ``_on_folder_thread_finished`` cleanup path
+as ``finished``/``failed``.
 Progress text/value come straight from the delivered CP1 snapshots -- no
 polling, estimating, or worker-thread reads. Cancel is nonblocking and
 idempotent (one ``Event.set()`` via ``worker.request_cancel()``), shows a
@@ -89,7 +90,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import torch
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -631,12 +632,17 @@ class InferencePage(QWidget):
         self._worker.failed.connect(self._on_failed)
         self._worker.finished.connect(self._thread.quit)
         self._worker.failed.connect(self._thread.quit)
-        # worker.deleteLater()는 worker 자신의 finished/failed에
-        # connect한다(thread.finished에 connect하면 worker thread의
-        # event loop가 이미 멈춘 뒤라 안전하지 않다 -- QtInferenceWorker
-        # docstring의 deleteLater ordering 계약 참고).
-        self._worker.finished.connect(self._worker.deleteLater)
-        self._worker.failed.connect(self._worker.deleteLater)
+        # 이전 방식(Python 소유 worker를 worker 신호 → deleteLater로 worker
+        # thread에서 삭제)에서는 반복 실행 중 간헐적 native crash가
+        # 관측됐다. 정확한 native 메커니즘은 미확정(PySide/Shiboken 객체
+        # 수명·정리 시점 관련 경합은 가설). thread.finished 시점에 worker
+        # thread 안에서(DirectConnection) worker를 GUI thread로 되돌리고,
+        # 삭제는 _on_thread_finished에서 GUI thread의 deleteLater로 한다
+        # (TrainingPage와 동일; 반복 실험 무발생은 재발 불가능성의 증명이 아님).
+        worker, gui_thread = self._worker, self.thread()
+        self._thread.finished.connect(
+            lambda: worker.moveToThread(gui_thread), Qt.ConnectionType.DirectConnection
+        )
         self._thread.finished.connect(self._thread.deleteLater)
         self._thread.finished.connect(self._on_thread_finished)
 
@@ -679,8 +685,8 @@ class InferencePage(QWidget):
         # connect한다(plain 함수/lambda는 worker thread에서 직접 실행됨).
         # Phase 12 CP3: progress/cancelled도 여기서, thread.start() 전에,
         # 실제 bound QObject 핸들러에 딱 한 번씩 연결한다. cancelled는
-        # finished/failed와 똑같이 thread.quit + worker.deleteLater 로 이어져
-        # 동일한 cleanup lifecycle을 탄다(중복 연결 없음).
+        # finished/failed와 똑같이 thread.quit 으로 이어져 동일한 cleanup
+        # lifecycle을 탄다(중복 연결 없음).
         self._folder_worker.progress.connect(self._on_folder_progress)
         self._folder_worker.finished.connect(self._on_folder_finished)
         self._folder_worker.cancelled.connect(self._on_folder_cancelled)
@@ -688,11 +694,12 @@ class InferencePage(QWidget):
         self._folder_worker.finished.connect(self._folder_thread.quit)
         self._folder_worker.cancelled.connect(self._folder_thread.quit)
         self._folder_worker.failed.connect(self._folder_thread.quit)
-        # worker.deleteLater()는 worker 자신의 finished/cancelled/failed에
-        # connect (QtFolderInferenceWorker docstring의 deleteLater ordering 계약).
-        self._folder_worker.finished.connect(self._folder_worker.deleteLater)
-        self._folder_worker.cancelled.connect(self._folder_worker.deleteLater)
-        self._folder_worker.failed.connect(self._folder_worker.deleteLater)
+        # worker 정리는 single-image 쪽과 동일: GUI thread로 되돌린 뒤
+        # _on_folder_thread_finished에서 GUI thread의 deleteLater로 삭제.
+        worker, gui_thread = self._folder_worker, self.thread()
+        self._folder_thread.finished.connect(
+            lambda: worker.moveToThread(gui_thread), Qt.ConnectionType.DirectConnection
+        )
         self._folder_thread.finished.connect(self._folder_thread.deleteLater)
         self._folder_thread.finished.connect(self._on_folder_thread_finished)
 
@@ -728,6 +735,8 @@ class InferencePage(QWidget):
         self._status_label.setText(f"Failed: {_bounded_inference_error(message)}")
 
     def _on_thread_finished(self) -> None:
+        if self._worker is not None:
+            self._worker.deleteLater()  # 이제 GUI thread 소속 -- GUI event loop가 삭제
         self._thread = None
         self._worker = None
         self._set_controls_enabled(True)
@@ -850,6 +859,8 @@ class InferencePage(QWidget):
         self._folder_progress_label.setText(_FOLDER_PROGRESS_PLACEHOLDER)
 
     def _on_folder_thread_finished(self) -> None:
+        if self._folder_worker is not None:
+            self._folder_worker.deleteLater()  # 이제 GUI thread 소속 -- GUI event loop가 삭제
         self._folder_thread = None
         self._folder_worker = None
         # The worker thread has fully cleaned up -- only now is it safe to

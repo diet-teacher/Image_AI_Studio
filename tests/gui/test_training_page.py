@@ -9,6 +9,7 @@ import threading
 from pathlib import Path
 
 import pytest
+import shiboken6
 from PySide6.QtWidgets import QFileDialog
 
 from image_ai_studio.application.training_controller import TrainingController
@@ -524,3 +525,371 @@ def test_repeated_run_thread_lifecycle_stress(tmp_path, qtbot) -> None:
     # 정리됐는지까지 확인해야 이 stress test가 deleteLater ordering을
     # 끝까지 검증한 것이 된다.
     _wait_for_thread_cleanup(page, qtbot)
+
+
+def _fill_auto_split_inputs(page, tmp_path):
+    from PIL import Image
+    from image_ai_studio.model_definition.serialization import save_model_spec
+    from image_ai_studio.model_definition.specs import FlattenSpec, LinearSpec, ModelSpec
+
+    save_model_spec(ModelSpec(name="auto_gui", input_shape=(3, 8, 8),
+                             layers=[FlattenSpec(), LinearSpec(out_features=2)]), tmp_path / "model.json")
+    for name in ("cat", "dog"):
+        folder = tmp_path / "data" / name
+        folder.mkdir(parents=True)
+        for i in range(8):
+            Image.new("RGB", (8, 8), (i * 20, 0, 0)).save(folder / f"{i}.png")
+    page._model_json_edit.setText(str(tmp_path / "model.json"))
+    page._dataset_root_edit.setText(str(tmp_path / "data"))
+    page._output_dir_edit.setText(str(tmp_path / "out"))
+    page._dataset_layout_combo.setCurrentIndex(1)
+    page._val_fraction_spin.setValue(0.25)
+    page._test_fraction_spin.setValue(0.25)
+    page._seed_spin.setValue(83)
+
+
+def test_auto_split_controls_map_through_builder_and_mode_switch(qtbot) -> None:
+    page = TrainingPage(controller=TrainingController(backend=lambda *a, **k: _fake_result()))
+    qtbot.addWidget(page)
+    assert page._build_request().dataset_layout == "prepared"
+    assert not page._val_fraction_spin.isEnabled()
+    assert not page._test_fraction_spin.isEnabled()
+    for _ in range(3):
+        page._dataset_layout_combo.setCurrentIndex(1)
+        page._val_fraction_spin.setValue(0.3)
+        page._test_fraction_spin.setValue(0.15)
+        page._seed_spin.setValue(83)
+        request = page._build_request()
+        assert (request.dataset_layout, request.val_fraction, request.test_fraction, request.seed) == (
+            "auto_split", 0.3, 0.15, 83,
+        )
+        assert page._val_fraction_spin.isEnabled() and page._test_fraction_spin.isEnabled()
+        page._dataset_layout_combo.setCurrentIndex(0)
+        assert page._build_request().dataset_layout == "prepared"
+        assert not page._val_fraction_spin.isEnabled() and not page._test_fraction_spin.isEnabled()
+
+
+@pytest.mark.parametrize("problem", ["fraction", "missing_root"])
+def test_auto_split_validation_failure_then_recovers(tmp_path, qtbot, problem) -> None:
+    from image_ai_studio.training.imagefolder_workflow import prepare_training_dataset
+    seen = []
+
+    def backend(request, **kwargs):
+        prepare_training_dataset(request)
+        seen.append(request)
+        return _fake_result()
+
+    controller = TrainingController(backend=backend)
+    page = TrainingPage(controller=controller)
+    qtbot.addWidget(page)
+    _fill_auto_split_inputs(page, tmp_path)
+    if problem == "fraction":
+        page._val_fraction_spin.setValue(0.8)
+    else:
+        page._dataset_root_edit.setText(str(tmp_path / "missing"))
+    page._on_start_clicked()
+    if problem == "fraction":
+        assert page._thread is None and page._worker is None
+        assert controller.state == "idle"
+    else:
+        qtbot.waitUntil(lambda: page._start_button.isEnabled(), timeout=5000)
+        _wait_for_thread_cleanup(page, qtbot)
+        assert controller.state == "failed"
+        assert page._thread is None and page._worker is None
+    assert seen == []
+    assert page._status_label.text() == "Failed"
+    assert page._error_summary_label.text()
+    assert page._dataset_layout_combo.isEnabled() and page._val_fraction_spin.isEnabled()
+    assert not (tmp_path / "out").exists()
+    page._val_fraction_spin.setValue(0.25)
+    page._dataset_root_edit.setText(str(tmp_path / "data"))
+    for _ in range(2):
+        _start_and_wait(page, controller, qtbot)
+        _wait_for_thread_cleanup(page, qtbot)
+        assert page._status_label.text() == "Completed"
+        assert page._error_summary_label.text() == ""
+    assert len(seen) == 2
+    assert all((r.dataset_layout, r.seed, r.val_fraction, r.test_fraction) ==
+               ("auto_split", 83, 0.25, 0.25) for r in seen)
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "stop", "close"])
+def test_auto_split_controls_restore_after_terminal_cleanup(tmp_path, qtbot, outcome) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    observed = []
+
+    def backend(request, *, progress_callback=None, should_stop=None):
+        entered.set()
+        assert release.wait(timeout=5)
+        observed.append(should_stop())
+        if outcome == "failure" and len(observed) == 1:
+            raise ValueError("fixture backend failure")
+        return _fake_result("user_stopped" if should_stop() else "completed")
+
+    controller = TrainingController(backend=backend)
+    page = TrainingPage(controller=controller)
+    qtbot.addWidget(page)
+    _fill_auto_split_inputs(page, tmp_path)
+    closes = []
+    page.close_requested.connect(lambda: closes.append(True))
+    page._on_start_clicked()
+    try:
+        qtbot.waitUntil(entered.is_set, timeout=5000)
+        for widget in (page._dataset_layout_combo, page._val_fraction_spin,
+                       page._test_fraction_spin, page._seed_spin, page._start_button):
+            assert not widget.isEnabled()
+        if outcome == "stop":
+            page._on_stop_clicked()
+        elif outcome == "close":
+            page.request_stop_and_close()
+            assert closes == []
+    finally:
+        release.set()
+        qtbot.waitUntil(lambda: page._start_button.isEnabled(), timeout=5000)
+        _wait_for_thread_cleanup(page, qtbot)
+    assert observed == [outcome in ("stop", "close")]
+    assert closes == ([True] if outcome == "close" else [])
+    assert page._dataset_layout_combo.isEnabled()
+    assert page._val_fraction_spin.isEnabled() and page._test_fraction_spin.isEnabled()
+    assert not page._stop_button.isEnabled()
+    assert not controller.is_running
+    page._dataset_layout_combo.setCurrentIndex(0)
+    assert not page._val_fraction_spin.isEnabled() and not page._test_fraction_spin.isEnabled()
+    _start_and_wait(page, controller, qtbot)
+    _wait_for_thread_cleanup(page, qtbot)
+    assert observed[-1] is False
+    assert page._status_label.text() == "Completed"
+    assert not page._val_fraction_spin.isEnabled() and not page._test_fraction_spin.isEnabled()
+    assert closes == ([True] if outcome == "close" else [])
+
+
+def test_auto_split_gui_request_reaches_real_workflow_splitter(tmp_path, qtbot, monkeypatch) -> None:
+    from image_ai_studio.training import imagefolder_workflow as workflow
+
+    page = TrainingPage()
+    qtbot.addWidget(page)
+    _fill_auto_split_inputs(page, tmp_path)
+    seen = []
+    original = workflow.make_imagefolder_auto_split_datasets
+
+    def capture(*args, **kwargs):
+        seen.append(kwargs.copy())
+        return original(*args, **kwargs)
+
+    class ReachedTraining(Exception):
+        pass
+
+    def stop_at_training(*args, **kwargs):
+        raise ReachedTraining("real workflow reached training after split")
+
+    monkeypatch.setattr(workflow, "make_imagefolder_auto_split_datasets", capture)
+    monkeypatch.setattr(workflow, "run_training", stop_at_training)
+    _start_and_wait(page, page._controller, qtbot)
+    _wait_for_thread_cleanup(page, qtbot)
+    assert "ReachedTraining" in page._error_summary_label.text()
+    assert len(seen) == 1  # Only the worker prepares the dataset.
+    assert all(entry == dict(root=tmp_path / "data", val_fraction=0.25,
+                             test_fraction=0.25, seed=83) for entry in seen)
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("action", ["stop", "close", "error"])
+def test_async_dataset_preparation_gate_lifecycle(tmp_path, qtbot, monkeypatch, action) -> None:
+    from PySide6.QtCore import QTimer
+    from image_ai_studio.training import imagefolder_workflow as workflow
+
+    entered, release = threading.Event(), threading.Event()
+    main_ident = threading.get_ident()
+    calls = []
+    original = workflow.prepare_training_dataset
+
+    def gated(request):
+        calls.append(threading.get_ident())
+        assert calls[-1] != main_ident
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(timeout=10), "test gate not released"
+            if action == "error":
+                raise ValueError("dataset preparation error " + "x" * 6000)
+        return original(request)
+
+    monkeypatch.setattr(workflow, "prepare_training_dataset", gated)
+    cleanup_running = []
+
+    class ObservedPage(TrainingPage):
+        def _on_thread_finished(self):
+            cleanup_running.append(self._thread.isRunning())
+            super()._on_thread_finished()
+
+    page = ObservedPage()
+    qtbot.addWidget(page)
+    _fill_auto_split_inputs(page, tmp_path)
+    page._epochs_spin.setValue(1)
+    page._batch_size_spin.setValue(2)
+    page._export_torchscript_check.setChecked(False)
+    page._checkpoint_out_edit.setText(str(tmp_path / "checkpoints" / "run.pt"))
+    closed = []
+    page.close_requested.connect(lambda: closed.append((page._thread, page.is_training_active())))
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("cancelled/invalid preparation reached training or publication")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(workflow, "build_model", forbidden)
+        guard.setattr(workflow, "run_training", forbidden)
+        guard.setattr(workflow, "write_manifest", forbidden)
+        page._on_start_clicked()
+        try:
+            qtbot.waitUntil(entered.is_set, timeout=5000)
+            assert page.is_training_active()
+            assert page._controller.state == "running"
+            assert page._status_label.text() == "Running..."
+            assert not page._start_button.isEnabled()
+            assert not page._dataset_layout_combo.isEnabled()
+            assert not page._val_fraction_spin.isEnabled()
+            assert not page._test_fraction_spin.isEnabled()
+            assert page._stop_button.isEnabled()
+            queued = []
+            QTimer.singleShot(0, lambda: queued.append(True))
+            qtbot.waitUntil(lambda: bool(queued), timeout=1000)
+            assert not release.is_set()  # Event processing did not unblock the worker.
+            thread = page._thread
+            page._on_start_clicked()  # Reentrant Start must not replace the live worker.
+            assert page._thread is thread and len(calls) == 1
+            if action == "stop":
+                page._on_stop_clicked()
+            elif action == "close":
+                page.request_stop_and_close()
+                page.request_stop_and_close()
+                assert closed == [] and thread.isRunning()
+            if action != "error":
+                assert page._controller.state == "stopping"
+                assert page._controller._stop_event.is_set()
+        finally:
+            release.set()
+            qtbot.waitUntil(lambda: page._thread is None, timeout=5000)
+        assert len(calls) == 1
+        assert page._worker is None and not page.is_training_active()
+        assert cleanup_running == [False]
+        assert page._start_button.isEnabled() and page._val_fraction_spin.isEnabled()
+        assert not (tmp_path / "out").exists()
+        assert not (tmp_path / "checkpoints").exists()
+        if action == "error":
+            assert page._status_label.text() == "Failed"
+            assert "dataset preparation error" in page._error_summary_label.text()
+            assert len(page._error_summary_label.text()) <= 500
+            assert len(page._details_text.toPlainText()) <= 4000
+        else:
+            assert page._status_label.text() == "Training stopped by user"
+            assert page._controller.state == "finished"
+        assert closed == ([(None, False)] if action == "close" else [])
+    # Same page/controller: a fresh token, one new scan, real CPU training/publication.
+    _start_and_wait(page, page._controller, qtbot)
+    _wait_for_thread_cleanup(page, qtbot)
+    assert len(calls) == 2
+    assert cleanup_running == [False, False]
+    assert page._status_label.text() == "Completed"
+    assert page._error_summary_label.text() == ""
+    assert not page._controller._stop_event.is_set()
+    assert (tmp_path / "out" / "artifact_manifest.json").exists()
+    assert (tmp_path / "checkpoints" / "run.pt").exists()
+    assert closed == ([(None, False)] if action == "close" else [])
+
+
+def test_stop_before_worker_begin_preserves_reserved_token(tmp_path, qtbot, monkeypatch) -> None:
+    from image_ai_studio.training import imagefolder_workflow as workflow
+
+    entered, release = threading.Event(), threading.Event()
+
+    class GatedController(TrainingController):
+        def begin_run(self):
+            entered.set()
+            assert release.wait(timeout=10)
+            super().begin_run()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("stopped startup must not prepare or train")
+
+    monkeypatch.setattr(workflow, "prepare_training_dataset", forbidden)
+    controller = GatedController()
+    page = TrainingPage(controller=controller)
+    qtbot.addWidget(page)
+    _fill_auto_split_inputs(page, tmp_path)
+    page._on_start_clicked()
+    try:
+        qtbot.waitUntil(entered.is_set, timeout=5000)
+        token = controller._stop_event
+        page._on_stop_clicked()
+        assert token.is_set()
+    finally:
+        release.set()
+        qtbot.waitUntil(lambda: page._thread is None, timeout=5000)
+    assert controller._stop_event is token and token.is_set()
+    assert page._status_label.text() == "Training stopped by user"
+    assert not (tmp_path / "out").exists()
+
+
+# -- worker QObject destruction (GUI worker lifecycle stabilization) ------------
+
+
+def _record_worker_destruction(worker) -> list[int]:
+    """`destroyed`를 plain 함수에 연결하면 C++ worker를 실제로 삭제하는
+    thread에서 직접 실행되므로, 그 thread id를 기록한다. 관측용 연결은
+    이것 하나뿐이고 worker 참조를 붙잡지 않는다."""
+    deleted_in: list[int] = []
+    worker.destroyed.connect(lambda *_: deleted_in.append(threading.get_ident()))
+    return deleted_in
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "stop"])
+def test_worker_qobject_destroyed_on_gui_thread_after_terminal_outcome(outcome, tmp_path, qtbot) -> None:
+    started, release = threading.Event(), threading.Event()
+
+    def backend(request, *, progress_callback=None, should_stop=None):
+        started.set()
+        assert release.wait(timeout=5)
+        if outcome == "failure":
+            raise ValueError("bad dataset")
+        return _fake_result(stop_reason="user_stopped" if should_stop() else "completed")
+
+    controller = TrainingController(backend=backend)
+    page = TrainingPage(controller=controller)
+    qtbot.addWidget(page)
+    _fill_minimum_valid_fields(page, tmp_path)
+
+    page._on_start_clicked()
+    worker = page._worker  # 테스트가 Python 참조를 계속 쥔다
+    deleted_in = _record_worker_destruction(worker)
+    assert started.wait(timeout=5)
+    if outcome == "stop":
+        page._on_stop_clicked()
+    release.set()
+
+    # 페이지가 참조를 놓는 것과 별개로 C++ QObject가 실제로 파괴되어야 하며,
+    # 삭제는 worker thread가 아니라 GUI thread에서 일어나야 한다.
+    qtbot.waitUntil(lambda: deleted_in != [], timeout=5000)
+    assert deleted_in == [threading.get_ident()]
+    assert not shiboken6.isValid(worker)
+    assert page._worker is None and page._thread is None
+    expected = {"success": "Completed", "failure": "Failed", "stop": "Training stopped by user"}
+    assert page._status_label.text() == expected[outcome]
+    assert page._start_button.isEnabled() is True
+
+
+def test_repeated_runs_destroy_every_worker_on_gui_thread(tmp_path, qtbot) -> None:
+    controller = TrainingController(backend=lambda *a, **k: _fake_result())
+    page = TrainingPage(controller=controller)
+    qtbot.addWidget(page)
+    _fill_minimum_valid_fields(page, tmp_path)
+
+    records = []
+    for _ in range(5):
+        page._on_start_clicked()
+        records.append(_record_worker_destruction(page._worker))
+        qtbot.waitUntil(lambda: page._start_button.isEnabled(), timeout=5000)
+        assert page._status_label.text() == "Completed"
+
+    qtbot.waitUntil(lambda: all(records), timeout=5000)
+    assert records == [[threading.get_ident()]] * 5
+    assert page._worker is None and page._thread is None

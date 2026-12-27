@@ -21,6 +21,7 @@ import threading
 from pathlib import Path
 
 import pytest
+import shiboken6
 from PySide6.QtGui import QImage, qRgb
 from PySide6.QtWidgets import QFileDialog, QFormLayout
 
@@ -3184,3 +3185,66 @@ def test_cp2_request_close_when_idle_still_emits_immediately_with_preview_loaded
     page.request_close()
 
     assert received == [True]
+
+
+# -- worker QObject destruction (GUI worker lifecycle stabilization) ------------
+
+
+def _record_worker_destruction(worker) -> list[int]:
+    """`destroyed`를 plain 함수에 연결하면 C++ worker를 실제로 삭제하는
+    thread에서 직접 실행되므로, 그 thread id를 기록한다."""
+    deleted_in: list[int] = []
+    worker.destroyed.connect(lambda *_: deleted_in.append(threading.get_ident()))
+    return deleted_in
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+def test_single_worker_qobject_destroyed_on_gui_thread(outcome, tmp_path, qtbot) -> None:
+    release = threading.Event()
+
+    def backend(request):
+        assert release.wait(timeout=5)
+        if outcome == "failure":
+            raise RuntimeError("boom")
+        return _fake_inference_result()
+
+    page = InferencePage(controller=InferenceController(backend=backend))
+    qtbot.addWidget(page)
+    _fill_minimum_valid_fields(page, tmp_path)
+
+    page._on_run_clicked()
+    worker = page._worker  # 테스트가 Python 참조를 계속 쥔다
+    deleted_in = _record_worker_destruction(worker)
+    release.set()
+
+    qtbot.waitUntil(lambda: deleted_in != [], timeout=5000)
+    assert deleted_in == [threading.get_ident()]
+    assert not shiboken6.isValid(worker)
+    assert page._worker is None and page._thread is None
+    assert page._run_button.isEnabled() is True
+
+
+@pytest.mark.parametrize("outcome", ["finished", "cancelled", "failed"])
+def test_folder_worker_qobject_destroyed_on_gui_thread(outcome, tmp_path, qtbot) -> None:
+    paused, resume = threading.Event(), threading.Event()
+    if outcome == "failed":
+        backend = _CoopFolderBackend(("a.png", "b.png"), fatal=RuntimeError("fatal folder error"))
+    else:
+        backend = _CoopFolderBackend(("a.png", "b.png", "c.png"), gate_before=1, paused=paused, resume=resume)
+    page = _cp3_page(qtbot, backend)
+    _fill_folder_fields(page, tmp_path)
+
+    page._on_run_clicked()
+    worker = page._folder_worker
+    deleted_in = _record_worker_destruction(worker)
+    if outcome != "failed":
+        qtbot.waitUntil(paused.is_set, timeout=5000)
+        if outcome == "cancelled":
+            page._on_folder_cancel_clicked()
+        resume.set()
+
+    qtbot.waitUntil(lambda: deleted_in != [], timeout=5000)
+    assert deleted_in == [threading.get_ident()]
+    assert not shiboken6.isValid(worker)
+    assert page._folder_worker is None and page._folder_thread is None
+    assert page._run_button.isEnabled() is True

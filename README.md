@@ -1889,6 +1889,24 @@ noncanonical 파일 경로는 기존 호환 경로를 유지합니다. 체크섬
 
 ---
 
+## Phase 16: ImageFolder 자동 분할
+
+Training 탭의 Dataset layout에서 `auto_split`을 선택하면 `root/cat/*.png`,
+`root/dog/*.png`처럼 클래스 폴더만 있는 로컬 ImageFolder를 복사 없이
+Train/Validation/Test로 나눕니다. 기본 layout은 기존 `prepared`이며,
+자동 모드의 validation/test 비율 기본값은 각각 0.2입니다. 클래스별
+고정 seed 분할은 모든 split에 각 클래스가 최소 한 장씩 있어야 합니다.
+동일 파일 목록·seed·비율은 동일 membership을 만들며, resume는 이 identity를
+확인합니다. 이미지 내용 자체를 해시하는 계약은 아닙니다.
+
+Dataset 탐색·준비는 worker에서 실행되어 GUI를 막지 않지만 탐색 자체는
+중간 취소되지 않습니다. 준비 중 Stop은 준비가 반환된 뒤 확인되며,
+마지막 학습 전 취소 확인을 지나면 기존 epoch 경계 Stop 계약이 적용됩니다.
+사용법, 오류 복구, CPU 통합 검증 및 한계는
+[Phase 16 ImageFolder auto split](docs/phase16_imagefolder_auto_split.md)을 참고하세요.
+
+---
+
 ## 현재 지원 범위
 
 * Sequential 기반 Model Definition (`ModelSpec`/`LayerSpec`, JSON
@@ -1999,9 +2017,6 @@ Training의 Stop과 폴더 추론의 Cancel은 GUI thread를 막거나 worker를
 
 * augmentation (RandomCrop, RandomHorizontalFlip, ColorJitter,
   RandAugment, AutoAugment 등)
-* `ImageFolder` 폴더의 자동 Train/Val/Test split (train/val/test로
-  이미 분리된 구조만 지원 -- 클래스 폴더만 있는 구조를 자동으로
-  나누는 기능은 없음)
 * dataset registry/factory를 통한 통합 연동 (CIFAR-10과 `ImageFolder`가
   각각 별도 함수로 연결되어 있고, 둘을 묶는 공통 factory/registry는
   아직 없음), Oxford-IIIT Pet 등 다른 dataset의 실제 연동

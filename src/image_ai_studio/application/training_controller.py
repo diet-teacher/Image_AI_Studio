@@ -29,6 +29,7 @@ from image_ai_studio.training.imagefolder_workflow import (
     SEED,
     ImageFolderWorkflowRequest,
     ImageFolderWorkflowResult,
+    TrainingPreparationStopped,
     run_imagefolder_training_workflow,
 )
 from image_ai_studio.training.loop import TrainingProgressCallback
@@ -73,6 +74,9 @@ def build_training_request(
     checkpoint_every: int | None = None,
     export_torchscript: bool = True,
     seed: int = SEED,
+    dataset_layout: str = "prepared",
+    val_fraction: float = 0.2,
+    test_fraction: float = 0.2,
 ) -> ImageFolderWorkflowRequest:
     """GUI 입력값과 `ImageFolderWorkflowRequest` 사이의 request-builder
     boundary(Phase 5A 조사 결론). 문자열 경로를 `Path`로 바꾸는 것
@@ -111,6 +115,9 @@ def build_training_request(
         device=device,
         pin_memory=pin_memory,
         non_blocking=non_blocking,
+        dataset_layout=dataset_layout,
+        val_fraction=val_fraction,
+        test_fraction=test_fraction,
     )
 
 
@@ -127,6 +134,20 @@ class TrainingController:
         self._backend = backend
         self._state: ControllerState = "idle"
         self._stop_event: threading.Event | None = None
+        self._prepared = False
+
+    def prepare_run(self) -> None:
+        """Reserve one worker start and its stop token before starting a thread.
+
+        The existing worker's begin_run consumes this reservation exactly once
+        without replacing a stop request received in the startup interval.
+        Callers using begin_run directly retain their original behavior.
+        """
+        if self.is_running:
+            raise TrainingAlreadyRunningError("cannot prepare a run while training is active")
+        self._stop_event = threading.Event()
+        self._state = "running"
+        self._prepared = True
 
     @property
     def state(self) -> ControllerState:
@@ -146,6 +167,9 @@ class TrainingController:
         "Finished에서 Idle로 되돌아가는" 별도 단계는 없다(docs/
         phase5b_application_qt_worker_integration_design.md §6 state
         model 참고)."""
+        if self._prepared:
+            self._prepared = False
+            return
         if self.is_running:
             raise TrainingAlreadyRunningError(
                 f"cannot start a new training run while controller state is {self._state!r}"
@@ -197,6 +221,9 @@ class TrainingController:
                 progress_callback=progress_callback,
                 should_stop=self._stop_event.is_set,
             )
+        except TrainingPreparationStopped:
+            self._state = "finished"
+            raise
         except BaseException:
             self._state = "failed"
             raise

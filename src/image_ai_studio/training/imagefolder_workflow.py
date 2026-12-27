@@ -78,7 +78,11 @@ from image_ai_studio.training.loop import (
 )
 from image_ai_studio.training.metrics import ClassificationMetrics
 from image_ai_studio.training.torchvision_dataset import (
+    ImageFolderAutoSplit,
     ImageFolderSplits,
+    _require_valid_seed,
+    _require_valid_split_fractions,
+    make_imagefolder_auto_split_datasets,
     make_imagefolder_datasets,
     require_matching_num_classes,
     save_class_mapping,
@@ -152,6 +156,20 @@ class ImageFolderWorkflowRequest:
     device: str = "cpu"
     pin_memory: bool = False
     non_blocking: bool = False
+    dataset_layout: str = "prepared"
+    val_fraction: float = 0.2
+    test_fraction: float = 0.2
+
+    def __post_init__(self) -> None:
+        self.validate_split_options()
+
+    def validate_split_options(self) -> None:
+        """Reuse CP1 validation; prepared mode ignores inactive split options."""
+        if self.dataset_layout not in ("prepared", "auto_split"):
+            raise ValueError("dataset_layout must be 'prepared' or 'auto_split'")
+        if self.dataset_layout == "auto_split":
+            _require_valid_split_fractions(self.val_fraction, self.test_fraction)
+            _require_valid_seed(self.seed)
 
 
 @dataclass
@@ -460,12 +478,37 @@ def _make_checkpoint_hook(
     return hook
 
 
+class TrainingPreparationStopped(RuntimeError):
+    """Cooperative stop before training; no new artifacts are published."""
+
+
+def prepare_training_dataset(
+    request: ImageFolderWorkflowRequest,
+) -> tuple[ModelSpec, ImageFolderSplits | ImageFolderAutoSplit]:
+    """Worker-side read-only dataset preparation, before output publication."""
+    request.validate_split_options()
+    model_spec = load_model_spec(request.model_json_path)
+    shape_trace = validate_model_spec(model_spec)
+    if request.dataset_layout == "auto_split":
+        splits = make_imagefolder_auto_split_datasets(
+            model_spec.input_shape, root=request.dataset_root,
+            val_fraction=request.val_fraction, test_fraction=request.test_fraction,
+            seed=request.seed,
+        )
+    else:
+        splits = make_imagefolder_datasets(model_spec.input_shape, root=request.dataset_root)
+    require_matching_num_classes(len(splits.classes), shape_trace[-1].output_shape)
+    return model_spec, splits
+
+
 def run_imagefolder_training_workflow(
     request: ImageFolderWorkflowRequest,
     *,
     progress_callback: TrainingProgressCallback | None = None,
     should_stop: ShouldStopCallback | None = None,
 ) -> ImageFolderWorkflowResult:
+    # Requests are mutable, so validate again before any filesystem publication.
+    request.validate_split_options()
     _validate_checkpoint_every(request.checkpoint_every)
     if request.checkpoint_every is not None and request.checkpoint_out is None:
         raise ValueError("checkpoint_every requires checkpoint_out to be set")
@@ -481,12 +524,16 @@ def run_imagefolder_training_workflow(
     effective_pin_memory = request.pin_memory if is_cuda else False
     effective_non_blocking = request.non_blocking if is_cuda else False
 
-    model_spec = load_model_spec(request.model_json_path)
-    shape_trace = validate_model_spec(model_spec)
-    final_shape = shape_trace[-1].output_shape
+    def check_preparation_stop() -> None:
+        # Prepared-layout epoch-boundary stop semantics remain unchanged.
+        if request.dataset_layout == "auto_split" and should_stop is not None and should_stop():
+            raise TrainingPreparationStopped("Stopped before training; no artifacts published")
 
-    splits = make_imagefolder_datasets(model_spec.input_shape, root=request.dataset_root)
-    require_matching_num_classes(len(splits.classes), final_shape)
+    check_preparation_stop()
+    model_spec, splits = prepare_training_dataset(request)
+    # Traversal itself is not interruptible: honor the retained token at this
+    # boundary before model construction, forward passes or checkpoint writes.
+    check_preparation_stop()
 
     # Phase 4P: class_weights가 설정돼 있으면 dataset의 실제 class 수와 길이가
     # 일치하는지 여기서 조기 검증한다(require_matching_num_classes()와 대칭적인
@@ -570,6 +617,7 @@ def run_imagefolder_training_workflow(
             torch.set_rng_state(cpu_rng_state)
         _restore_cuda_rng_state(cuda_rng_state, request.device)
 
+        check_preparation_stop()
         training_result = run_training(
             model, train_loader, val_loader, request.training_config, device=request.device,
             resume_state=resume_state, progress_callback=progress_callback, should_stop=should_stop,

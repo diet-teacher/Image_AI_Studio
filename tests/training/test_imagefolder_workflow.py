@@ -3170,3 +3170,104 @@ def test_manifest_invalidation_failure_prevents_any_canonical_replacement(
 
     assert manifest_path.is_dir()
     assert (output_dir / _MODEL_DEFINITION_FILENAME).read_bytes() == sentinel
+
+
+def _auto_split_request(tmp_path: Path, *, count: int = 8) -> ImageFolderWorkflowRequest:
+    root = tmp_path / "class_root"
+    _make_split(root, "", count_per_class=count)
+    return ImageFolderWorkflowRequest(
+        model_json_path=_write_model_json(tmp_path, _spec()), dataset_root=root,
+        output_dir=tmp_path / "out", checkpoint_out=tmp_path / "checkpoints" / "run.pt",
+        training_config=TrainingConfig(epochs=1, batch_size=2, learning_rate=0.01),
+        export_torchscript=False, dataset_layout="auto_split",
+        val_fraction=0.25, test_fraction=0.25, seed=SEED,
+    )
+
+
+def test_auto_split_real_workflow_resume_matches_continuous(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    request = _auto_split_request(tmp_path)
+    first = run_imagefolder_training_workflow(request)
+    metadata = load_imagefolder_resume_metadata(first.checkpoint_metadata_path)
+    assert (metadata.train_size, metadata.val_size, metadata.test_size) == (8, 4, 4)
+    assert (metadata.split_seed, metadata.split_val_fraction, metadata.split_test_fraction) == (SEED, 0.25, 0.25)
+    verify_manifest(request.output_dir)
+    resumed = run_imagefolder_training_workflow(replace(
+        request, resume_from=request.checkpoint_out,
+        output_dir=tmp_path / "resumed", checkpoint_out=tmp_path / "resumed.pt",
+    ))
+    continuous = run_imagefolder_training_workflow(replace(
+        request, training_config=TrainingConfig(epochs=2, batch_size=2, learning_rate=0.01),
+        output_dir=tmp_path / "continuous", checkpoint_out=tmp_path / "continuous.pt",
+    ))
+    assert resumed.history.train_losses == continuous.history.train_losses
+    assert resumed.history.val_losses == continuous.history.val_losses
+    a = load_training_checkpoint(resumed.checkpoint_path)
+    b = load_training_checkpoint(continuous.checkpoint_path)
+    assert all(torch.equal(a["model_state_dict"][key], b["model_state_dict"][key]) for key in a["model_state_dict"])
+    verify_manifest(resumed.best_model_state_dict_path.parent)
+
+
+@pytest.mark.parametrize("change", ["seed", "val_fraction", "test_fraction", "membership"])
+def test_auto_split_resume_rejects_changed_identity_before_publication(tmp_path: Path, change: str) -> None:
+    from dataclasses import replace
+
+    request = _auto_split_request(tmp_path)
+    run_imagefolder_training_workflow(request)
+    kwargs = {"resume_from": request.checkpoint_out, "checkpoint_out": tmp_path / "new" / "run.pt",
+              "output_dir": tmp_path / "new_out"}
+    if change == "membership":
+        old = request.dataset_root / "cat" / "0.png"
+        old.rename(old.with_name("renamed.png"))
+    else:
+        kwargs[change] = SEED + 1 if change == "seed" else 0.26
+    checkpoint_bytes = request.checkpoint_out.read_bytes()
+    with pytest.raises(ValueError, match="cannot resume: checkpoint metadata field"):
+        run_imagefolder_training_workflow(replace(request, **kwargs))
+    assert not kwargs["output_dir"].exists()
+    assert not kwargs["checkpoint_out"].parent.exists()
+    assert request.checkpoint_out.read_bytes() == checkpoint_bytes
+
+
+@pytest.mark.parametrize("problem", ["fraction", "seed", "small_class", "missing", "layout"])
+def test_auto_split_validation_does_not_publish_or_train(tmp_path: Path, monkeypatch, problem: str) -> None:
+    request = _auto_split_request(tmp_path, count=2 if problem == "small_class" else 8)
+    if problem == "fraction":
+        request.val_fraction = 0.9
+    elif problem == "seed":
+        request.seed = False
+    elif problem == "missing":
+        request.dataset_root = tmp_path / "missing"
+    elif problem == "layout":
+        request.dataset_layout = "automatic_typo"
+    request.output_dir.mkdir()
+    sentinel = request.output_dir / ARTIFACT_MANIFEST_FILENAME
+    sentinel.write_bytes(b"previous bundle attestation")
+
+    def forbidden_training(*args, **kwargs):
+        pytest.fail("invalid split reached training")
+
+    monkeypatch.setattr(imagefolder_workflow, "run_training", forbidden_training)
+    with pytest.raises(ValueError):
+        run_imagefolder_training_workflow(request)
+    assert list(request.output_dir.iterdir()) == [sentinel]
+    assert sentinel.read_bytes() == b"previous bundle attestation"
+    assert not request.checkpoint_out.parent.exists()
+
+
+def test_prepared_layout_ignores_inactive_split_controls(tmp_path: Path, monkeypatch) -> None:
+    _make_standard_dataset(tmp_path / "prepared")
+    request = ImageFolderWorkflowRequest(
+        model_json_path=_write_model_json(tmp_path, _spec()), dataset_root=tmp_path / "prepared",
+        output_dir=tmp_path / "out", training_config=TrainingConfig(epochs=1, batch_size=2, learning_rate=0.01),
+        export_torchscript=False, val_fraction=0.9, test_fraction=0.9,
+    )
+
+    def forbidden_auto(*args, **kwargs):
+        pytest.fail("prepared default called auto splitter")
+
+    monkeypatch.setattr(imagefolder_workflow, "make_imagefolder_auto_split_datasets", forbidden_auto)
+    result = run_imagefolder_training_workflow(request)
+    assert result.stop_reason == "completed"
+    verify_manifest(request.output_dir)
